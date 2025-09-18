@@ -1,9 +1,9 @@
-use clap::{ArgAction, Parser};
-use walkdir::WalkDir;
-use std::{fs, path::PathBuf, collections::HashMap};
 use chrono::NaiveDateTime;
-use log::{info, warn, error};
-use exif::{Reader, Tag, In, Value};
+use clap::{ArgAction, Parser};
+use exif::{In, Reader, Tag, Value};
+use log::{error, warn};
+use std::{collections::HashMap, fs, path::PathBuf};
+use walkdir::WalkDir;
 
 #[derive(Parser)]
 #[command(name = "img_renamer")]
@@ -22,8 +22,8 @@ struct Cli {
     #[arg(short, long, default_value = "")]
     suffix: String,
 
-    /// Format for renaming (default: "%Y-%m-%d_%H-%M-%S")
-    #[arg(short, long, default_value = "%Y-%m-%d_%H-%M-%S")]
+    /// Format for renaming (default: "%Y-%m-%d_%Hh%Mm%Ss")
+    #[arg(short, long, default_value = "%Y-%m-%d_%Hh%Mm%Ss")]
     format: String,
 
     /// Perform a dry run (don't rename files)
@@ -53,24 +53,38 @@ fn main() {
         std::process::exit(1);
     }
 
+    let mut files_found = 0;
+    let mut image_files_found = 0;
+    let mut no_exif_data = 0;
+    let mut incorrect_exif_data = 0;
+    let mut renamed_files = 0;
+    let mut skipped_files = 0;
     let mut existing_names: HashMap<String, usize> = HashMap::new();
 
     for entry in WalkDir::new(&path).into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file() {
+        if entry.file_type().is_dir() {
             continue;
         }
+        files_found += 1;
 
-        let ext = entry.path().extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        let ext = entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if !["jpg", "jpeg", "png", "tiff", "heic", "webp"].contains(&ext.as_str()) {
             continue;
         }
+        image_files_found += 1;
 
         match fs::File::open(entry.path()) {
             Ok(file) => {
                 let exifreader = Reader::new();
                 match exifreader.read_from_container(&mut std::io::BufReader::new(&file)) {
                     Ok(exif) => {
-                        let datetime_field = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY)
+                        let datetime_field = exif
+                            .get_field(Tag::DateTimeOriginal, In::PRIMARY)
                             .or_else(|| exif.get_field(Tag::DateTime, In::PRIMARY));
 
                         if let Some(field) = datetime_field {
@@ -85,14 +99,29 @@ fn main() {
                             if let Some(exif_str) = exif_str_opt {
                                 if let Ok(date) = parse_exif_datetime(&exif_str) {
                                     let formatted = date.format(&cli.format).to_string();
-                                    let new_name = format!("{}{}{}", cli.prefix, formatted, cli.suffix);
+                                    let new_name =
+                                        format!("{}{}{}", cli.prefix, formatted, cli.suffix);
+
+                                    if entry.path().file_stem().unwrap().to_string_lossy()
+                                        == new_name
+                                    {
+                                        println!(
+                                            "Skipping {:?} as it is already named correctly.",
+                                            entry.path()
+                                        );
+                                        skipped_files += 1;
+                                        continue;
+                                    }
+
                                     let ext = entry.path().extension().unwrap().to_string_lossy();
 
-                                    let mut final_name = format!("{}.{}", new_name, ext);
+                                    let mut final_name = format!("{new_name}.{ext}");
                                     let mut count = 1;
 
-                                    while existing_names.contains_key(&final_name) || entry.path().with_file_name(&final_name).exists() {
-                                        final_name = format!("{}_{}.{}", new_name, count, ext);
+                                    while existing_names.contains_key(&final_name)
+                                        || entry.path().with_file_name(&final_name).exists()
+                                    {
+                                        final_name = format!("{new_name}_{count}.{ext}");
                                         count += 1;
                                     }
 
@@ -100,24 +129,38 @@ fn main() {
 
                                     let new_path = entry.path().with_file_name(&final_name);
                                     if cli.dry_run {
-                                        info!("[dry-run] Rename: {:?} -> {:?}", entry.path(), new_path);
+                                        println!(
+                                            "[dry-run] Rename: {:?} -> {:?}",
+                                            entry.path(),
+                                            new_path
+                                        );
                                     } else {
                                         match fs::rename(entry.path(), &new_path) {
-                                            Ok(_) => info!("Renamed: {:?} -> {:?}", entry.path(), new_path),
-                                            Err(e) => warn!("Failed to rename {:?}: {}", entry.path(), e),
+                                            Ok(_) => {
+                                                renamed_files += 1;
+                                                println!(
+                                                    "Renamed: {:?} -> {:?}",
+                                                    entry.path(),
+                                                    new_path
+                                                )
+                                            }
+                                            Err(e) => {
+                                                warn!("Failed to rename {:?}: {}", entry.path(), e)
+                                            }
                                         }
                                     }
                                 } else {
+                                    incorrect_exif_data += 1;
                                     warn!("Could not parse EXIF date from {:?}", entry.path());
                                 }
                             } else {
+                                incorrect_exif_data += 1;
                                 warn!("Could not get EXIF date string from {:?}", entry.path());
                             }
-                        } else {
-                            warn!("No EXIF date for {:?}", entry.path());
                         }
                     }
                     Err(_) => {
+                        no_exif_data += 1;
                         warn!("No EXIF data for {:?}", entry.path());
                     }
                 }
@@ -127,6 +170,13 @@ fn main() {
             }
         }
     }
+    println!("\n--- Summary ---");
+    println!("All files found (including hidden ones): {}", files_found);
+    println!("Images found: {}", image_files_found);
+    println!("Images with no EXIF data: {}", no_exif_data);
+    println!("Images with incorrect EXIF data: {}", incorrect_exif_data);
+    println!("Renamed images: {}", renamed_files);
+    println!("Skipped images: {}", skipped_files);
 }
 
 fn parse_exif_datetime(s: &str) -> Result<NaiveDateTime, chrono::ParseError> {
